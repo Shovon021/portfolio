@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Sarfaraz Ahamed Shovon — Simple Portfolio Interactions
+   Sarfaraz Ahamed Shovon — Portfolio Interactions & Smart Media Controller
    ========================================================================== */
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -39,94 +39,274 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // Carousel Logic
-  const carousels = document.querySelectorAll('.carousel-container');
-  carousels.forEach(container => {
+  // ── Shared Image Hydration (Idempotent) ─────────────────────────────────
+  function trackImageLoad(img, container) {
+    if (!img) return;
+    const markLoaded = () => {
+      img.classList.add('loaded');
+      if (container && img.classList.contains('active')) {
+        container.classList.remove('is-loading');
+      }
+    };
+
+    if (img.getAttribute('src') && img.complete && img.naturalWidth > 0) {
+      markLoaded();
+      return;
+    }
+
+    if (container && img.classList.contains('active') && img.getAttribute('src')) {
+      container.classList.add('is-loading');
+    }
+
+    if (img.dataset.loadTracked === 'true') return;
+    img.dataset.loadTracked = 'true';
+
+    img.addEventListener('load', markLoaded, { once: true });
+    img.addEventListener('error', () => {
+      if (container && img.classList.contains('active')) {
+        container.classList.remove('is-loading');
+      }
+    }, { once: true });
+  }
+
+  function hydrateImage(img, container) {
+    if (!img || img.dataset.hydrated === 'true') return;
+    if (img.dataset.srcset) {
+      img.setAttribute('srcset', img.dataset.srcset);
+      img.removeAttribute('data-srcset');
+    }
+    if (img.dataset.src) {
+      img.setAttribute('src', img.dataset.src);
+      img.removeAttribute('data-src');
+    }
+    img.dataset.hydrated = 'true';
+    trackImageLoad(img, container);
+  }
+
+  /**
+   * Idempotently hydrates deferred images inside any root (section wrapper or carousel).
+   * @param {Element} root
+   * @param {{ slides?: 'first' | 'all' }} [options]
+   */
+  function hydrate(root, { slides = 'all' } = {}) {
+    if (!root) return;
+    if (root.classList.contains('carousel-container')) {
+      const imgs = slides === 'first'
+        ? root.querySelectorAll('.carousel-img.active')
+        : root.querySelectorAll('.carousel-img');
+      imgs.forEach((img) => hydrateImage(img, root));
+      return;
+    }
+
+    const containers = root.querySelectorAll('.carousel-container');
+    containers.forEach((container) => {
+      if (container.offsetParent === null) return;
+      const imgs = slides === 'first'
+        ? container.querySelectorAll('.carousel-img.active')
+        : container.querySelectorAll('.carousel-img');
+      imgs.forEach((img) => hydrateImage(img, container));
+    });
+  }
+
+  // ── Carousel Controller (Single Timer + Visibility + A11y + Swipe) ─────
+  const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let prefersReducedMotion = reducedMotionQuery.matches;
+  const carouselStates = new Map();
+
+  function stopAutoPlay(state) {
+    if (!state || state.userInteracted) return;
+    state.userInteracted = true;
+    if (state.track) {
+      state.track.setAttribute('aria-live', 'polite');
+    }
+  }
+
+  function goToSlide(state, direction, { fromUser = false } = {}) {
+    const { container, images } = state;
+    if (images.length <= 1) return;
+
+    if (fromUser) {
+      stopAutoPlay(state);
+    }
+
+    // Ensure all slides in this carousel are hydrated on interaction
+    hydrate(container, { slides: 'all' });
+
+    const nextIndex = (state.currentIndex + direction + images.length) % images.length;
+    const targetImg = images[nextIndex];
+
+    // If auto-playing and next slide isn't ready yet, wait for next tick rather than flashing blank
+    if (!fromUser && (!targetImg.getAttribute('src') || !targetImg.complete || targetImg.naturalWidth === 0)) {
+      return;
+    }
+
+    images[state.currentIndex].classList.remove('active');
+    targetImg.classList.add('active');
+    state.currentIndex = nextIndex;
+
+    if (targetImg.classList.contains('loaded') || (targetImg.complete && targetImg.naturalWidth > 0)) {
+      targetImg.classList.add('loaded');
+      container.classList.remove('is-loading');
+    } else {
+      container.classList.add('is-loading');
+      trackImageLoad(targetImg, container);
+    }
+  }
+
+  const carouselObserver = 'IntersectionObserver' in window
+    ? new IntersectionObserver((entries) => {
+        entries.forEach((entry) => {
+          const state = carouselStates.get(entry.target);
+          if (!state) return;
+          state.isVisible = entry.isIntersecting;
+          if (entry.isIntersecting) {
+            hydrate(entry.target, { slides: 'all' });
+          }
+        });
+      }, { rootMargin: '200px 0px', threshold: 0.05 })
+    : null;
+
+  document.querySelectorAll('.carousel-container').forEach((container) => {
     const track = container.querySelector('.carousel-track');
-    const images = track.querySelectorAll('.carousel-img');
-    if(images.length === 0) return;
-    
-    let currentIndex = 0;
-    
-    // Set up auto scroll
-    let autoPlay = setInterval(() => {
-      move(1);
-    }, 3000);
+    const images = track ? Array.from(track.querySelectorAll('.carousel-img')) : [];
+    if (images.length === 0) return;
 
-    const move = (direction) => {
-      currentIndex += direction;
-      if (currentIndex >= images.length) currentIndex = 0;
-      if (currentIndex < 0) currentIndex = images.length - 1;
-      updateTrack();
+    images.forEach((img) => trackImageLoad(img, container));
+
+    const state = {
+      container,
+      track,
+      images,
+      currentIndex: Math.max(0, images.findIndex((img) => img.classList.contains('active'))),
+      isVisible: false,
+      isHovered: false,
+      userInteracted: false,
     };
+    carouselStates.set(container, state);
 
-    const updateTrack = () => {
-      images.forEach(img => img.classList.remove('active'));
-      images[currentIndex].classList.add('active');
-    };
-
-    // Manual controls
     const prevBtn = container.querySelector('.prev-btn');
     const nextBtn = container.querySelector('.next-btn');
 
     if (prevBtn) {
-      prevBtn.addEventListener('click', () => {
-        clearInterval(autoPlay);
-        move(-1);
-        autoPlay = setInterval(() => move(1), 3000);
-      });
+      prevBtn.addEventListener('click', () => goToSlide(state, -1, { fromUser: true }));
+    }
+    if (nextBtn) {
+      nextBtn.addEventListener('click', () => goToSlide(state, 1, { fromUser: true }));
     }
 
-    if (nextBtn) {
-      nextBtn.addEventListener('click', () => {
-        clearInterval(autoPlay);
-        move(1);
-        autoPlay = setInterval(() => move(1), 3000);
-      });
+    container.addEventListener('mouseenter', () => { state.isHovered = true; });
+    container.addEventListener('mouseleave', () => { state.isHovered = false; });
+
+    container.addEventListener('keydown', (event) => {
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        goToSlide(state, -1, { fromUser: true });
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        goToSlide(state, 1, { fromUser: true });
+      }
+    });
+
+    let touchStartX = 0;
+    let touchStartY = 0;
+    container.addEventListener('touchstart', (event) => {
+      if (event.touches.length !== 1) return;
+      touchStartX = event.touches[0].clientX;
+      touchStartY = event.touches[0].clientY;
+    }, { passive: true });
+
+    container.addEventListener('touchend', (event) => {
+      if (event.changedTouches.length !== 1) return;
+      const dx = event.changedTouches[0].clientX - touchStartX;
+      const dy = event.changedTouches[0].clientY - touchStartY;
+      if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy)) {
+        goToSlide(state, dx < 0 ? 1 : -1, { fromUser: true });
+      }
+    }, { passive: true });
+
+    if (carouselObserver) {
+      carouselObserver.observe(container);
+    } else {
+      state.isVisible = true;
+      hydrate(container, { slides: 'all' });
     }
   });
 
-  // See More Projects Logic
-  const seeMoreProjectsBtn = document.getElementById('seeMoreProjectsBtn');
-  const extraProjects = document.getElementById('extraProjects');
-  if (seeMoreProjectsBtn && extraProjects) {
-    if (localStorage.getItem('extraProjectsExpanded') === 'true') {
-      extraProjects.style.display = 'block';
-      seeMoreProjectsBtn.style.display = 'none';
-    } else {
-      extraProjects.style.display = 'none';
-      seeMoreProjectsBtn.style.display = 'inline-block';
-    }
+  // Single shared auto-play timer for all visible carousels
+  let sharedTimer = null;
 
-    seeMoreProjectsBtn.addEventListener('click', () => {
-      extraProjects.style.display = 'block';
-      seeMoreProjectsBtn.style.display = 'none';
-      localStorage.setItem('extraProjectsExpanded', 'true');
+  function startSharedTimer() {
+    if (sharedTimer || prefersReducedMotion || document.hidden || carouselStates.size === 0) return;
+    sharedTimer = window.setInterval(() => {
+      if (prefersReducedMotion || document.hidden) return;
+      carouselStates.forEach((state) => {
+        if (
+          state.images.length > 1 &&
+          state.isVisible &&
+          !state.isHovered &&
+          !state.userInteracted &&
+          state.container.offsetParent !== null
+        ) {
+          goToSlide(state, 1, { fromUser: false });
+        }
+      });
+    }, 3000);
+  }
+
+  function stopSharedTimer() {
+    if (!sharedTimer) return;
+    clearInterval(sharedTimer);
+    sharedTimer = null;
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopSharedTimer();
+    } else {
+      startSharedTimer();
+    }
+  });
+
+  if (reducedMotionQuery.addEventListener) {
+    reducedMotionQuery.addEventListener('change', (event) => {
+      prefersReducedMotion = event.matches;
+      if (prefersReducedMotion) {
+        stopSharedTimer();
+      } else {
+        startSharedTimer();
+      }
     });
   }
 
-  const seeMoreProjectsBtn2 = document.getElementById('seeMoreProjectsBtn2');
-  const extraProjects2 = document.getElementById('extraProjects2');
-  const githubLinkSection = document.getElementById('githubLinkSection');
-  
-  if (seeMoreProjectsBtn2 && extraProjects2) {
-    if (localStorage.getItem('extraProjects2Expanded') === 'true') {
-      extraProjects2.style.display = 'block';
-      seeMoreProjectsBtn2.style.display = 'none';
-      if (githubLinkSection) githubLinkSection.style.display = 'block';
+  startSharedTimer();
+
+  // ── See More Projects Logic (Expand + Hydrate First Slides) ─────────────
+  function setupExpandSection(btnId, sectionId, storageKey, onReveal) {
+    const btn = document.getElementById(btnId);
+    const section = document.getElementById(sectionId);
+    if (!btn || !section) return;
+
+    const reveal = ({ persist }) => {
+      section.style.display = 'block';
+      btn.style.display = 'none';
+      hydrate(section, { slides: 'first' });
+      if (onReveal) onReveal();
+      if (persist) localStorage.setItem(storageKey, 'true');
+    };
+
+    if (localStorage.getItem(storageKey) === 'true') {
+      reveal({ persist: false });
     } else {
-      extraProjects2.style.display = 'none';
-      seeMoreProjectsBtn2.style.display = 'inline-block';
-      if (githubLinkSection) githubLinkSection.style.display = 'none';
+      section.style.display = 'none';
+      btn.style.display = 'inline-block';
     }
 
-    seeMoreProjectsBtn2.addEventListener('click', () => {
-      extraProjects2.style.display = 'block';
-      seeMoreProjectsBtn2.style.display = 'none';
-      if (githubLinkSection) githubLinkSection.style.display = 'block';
-      localStorage.setItem('extraProjects2Expanded', 'true');
-    });
+    btn.addEventListener('click', () => reveal({ persist: true }));
   }
 
-  console.log("Portfolio loaded with mobile menu, search, and carousel.");
+  setupExpandSection('seeMoreProjectsBtn', 'extraProjects', 'extraProjectsExpanded');
+  setupExpandSection('seeMoreProjectsBtn2', 'extraProjects2', 'extraProjects2Expanded', () => {
+    const githubLinkSection = document.getElementById('githubLinkSection');
+    if (githubLinkSection) githubLinkSection.style.display = 'block';
+  });
 });
